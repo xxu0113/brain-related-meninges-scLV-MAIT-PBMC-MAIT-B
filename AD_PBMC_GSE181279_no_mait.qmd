@@ -1,0 +1,139 @@
+---
+title: "PBMC in AD - GSE181279 - no MAIT signautre"
+format: pdf
+editor: visual
+---
+
+**PBMC in AD - GSE181279 - no MAIT signautre**
+
+**Goal**: I am curious if in AD, the MAIT B cell interaction is changed, I didn't find liver scRNA dataset for AD but I found PBMC dataset for AD and healthy people, **GSE181279.** Ask whether **MAIT–B cell interaction** changes in AD vs NC.
+
+**Dataset.** 5′ scRNA-seq (10x) of PBMCs from **3 AD** (amyloid-positive) and **2 controls (NC)** (amyloid-negative). Paper: Single-Cell RNA Sequencing of Peripheral Blood Reveals Immune Cell Signatures in Alzheimer's Disease. PMID: 34447367.
+
+**Workflow:** load the five `*_GEX` samples,merge & cluster,label **B** and **MAIT**, but no clear MAIT signature.
+
+**Results**: In this paper, they didn't mention MAIT cells but I also don't find a clear MAIT cell signature (the paper not reporting MAIT also).
+
+**Next:** Maybe I can see if in aging, the MAIT B cell interaction is changed.
+
+```{r}
+need <- c("Seurat","Matrix","patchwork","ggplot2","data.table")
+for(p in need) if(!requireNamespace(p, quietly=TRUE)) install.packages(p)
+if(!requireNamespace("CellChat", quietly=TRUE)) {
+  if(!requireNamespace("remotes", quietly=TRUE)) install.packages("remotes")
+  remotes::install_github("sqjin/CellChat")
+}
+library(Seurat); library(Matrix); library(ggplot2); library(CellChat)
+
+```
+
+1\) Load & merge GEX samples
+
+This will correctly read each GSM triplet, annotate `sample_id` (AD1/AD2/AD3/NC1/NC2) and `condition` (AD/NC), and merge them into a single Seurat object `pbmc` ready for QC → PCA/UMAP → clustering → MAIT detection.
+
+```{r}
+## ---------- 1) Load & merge GEX samples (from one RAW folder) ----------
+
+library(Seurat)
+library(Matrix)
+library(tools)
+
+raw_dir <- "~/Downloads/GSE181279_RAW"   # <-- change if needed
+
+# find the 10x triplets by their *matrix* file and derive the other two paths
+mat_files <- list.files(raw_dir, pattern = "_matrix\\.mtx\\.gz$", full.names = TRUE)
+
+read_one <- function(mtx_path) {
+  base <- sub("_matrix\\.mtx\\.gz$", "", basename(mtx_path))    # e.g., "GSM5494107_AD1"
+  feat_path <- file.path(raw_dir, paste0(base, "_features.tsv.gz"))
+  bc_path   <- file.path(raw_dir, paste0(base, "_barcodes.tsv.gz"))
+  stopifnot(file.exists(feat_path), file.exists(bc_path))
+
+  # 10x reader from plain files
+  m <- ReadMtx(mtx = mtx_path, features = feat_path, cells = bc_path)
+  obj <- CreateSeuratObject(m, project = base, min.cells = 3, min.features = 200)
+
+  # sample_id like "AD1" or "NC2" from the filename
+  sid <- sub(".*_(AD[0-9]+|NC[0-9]+)$", "\\1", base)
+  obj$sample_id <- sid
+  obj$condition <- ifelse(grepl("^AD", sid), "AD", "NC")
+  obj
+}
+
+objs <- lapply(mat_files, read_one)
+
+# keep only the five GEX samples (in case other files are present)
+keep <- vapply(objs, function(o) o$sample_id[1], character(1)) %in% c("AD1","AD2","AD3","NC1","NC2")
+objs <- objs[keep]
+
+# merge into one Seurat object
+pbmc <- Reduce(function(x, y) merge(x, y), objs)
+
+# quick check
+table(pbmc$sample_id)
+table(pbmc$condition)
+pbmc
+
+```
+
+QC,normalize,PCA,UMAP,clustering
+
+```{r}
+pbmc[["percent.mt"]] <- PercentageFeatureSet(pbmc, pattern="^MT-")
+VlnPlot(pbmc, c("nFeature_RNA","nCount_RNA","percent.mt"), ncol=3)
+
+# gentle filtering; tweak if needed
+pbmc <- subset(pbmc, subset = nFeature_RNA > 200 & nFeature_RNA < 6000 & percent.mt < 15)
+pbmc <- NormalizeData(pbmc) |>
+  FindVariableFeatures(nfeatures=3000) |>
+  ScaleData()
+
+# PCA
+max_pcs <- min(30, min(ncol(pbmc), 100))
+pbmc <- RunPCA(pbmc, npcs = max_pcs, verbose=FALSE)
+
+# choose dims adaptively
+dims_use <- 1:min(20, ncol(pbmc[["pca"]]))
+pbmc <- FindNeighbors(pbmc, dims=dims_use) |>
+  FindClusters(resolution=0.5)
+
+# UMAP (make sure neighbors < nCells)
+n_cells <- ncol(pbmc)
+n_neighbors <- max(10, min(30, n_cells - 1))
+pbmc <- RunUMAP(pbmc, dims=dims_use, n.neighbors=n_neighbors, verbose=FALSE)
+
+DimPlot(pbmc, reduction="umap", group.by="seurat_clusters", label=TRUE)
+
+```
+
+now already have a merged pbmc object and have completed PCA/UMAP/clustering. Next,
+
+Visualize the distribution of classical marker genes across clusters → to identify the MAIT and B cell clusters.
+
+Determine cluster identities based on marker expression → manually assign the MAIT cluster and B cell cluster.
+
+Write these cluster identities into the metadata, then subset these two populations and pass them to CellChat
+
+```{r}
+#  RNA 
+DefaultAssay(pbmc) <- "RNA"
+
+# B cell markers
+b_markers <- c("MS4A1","CD79A","CD79B","BANK1")
+
+# MAIT markers (MAIT = CD8 subset, with ZBTB16, RORC, CXCR6, IL7R, KLRB1/CD161)
+mait_markers <- c("CD3E","CD8A","CD8B","ZBTB16","KLRB1","SLC4A10","TRAV1-2","RORC","CXCR6","IL7R")
+
+# across clusters
+DotPlot(pbmc, features = list(
+  Bcell = b_markers,
+  MAIT  = mait_markers
+), group.by="seurat_clusters") + RotatedAxis()
+
+#feature plot
+FeaturePlot(pbmc, features = c("MS4A1","CD79A","ZBTB16","CXCR6","IL7R"), 
+            reduction="umap", cols=c("lightgrey","blue"))
+
+```
+
+conclusion: i didn't see a clear MAIT cell signature

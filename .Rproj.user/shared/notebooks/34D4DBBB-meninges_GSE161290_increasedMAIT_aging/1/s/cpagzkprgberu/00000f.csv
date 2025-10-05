@@ -1,0 +1,4 @@
+"0","# continue from `combined` (DefaultAssay = ""integrated"")"
+"0","combined <- ScaleData(combined, verbose = FALSE)"
+"0","combined <- RunPCA(combined, npcs = 50, verbose = FALSE)"
+"0","ElbowPlot(combined, ndims = 50)"

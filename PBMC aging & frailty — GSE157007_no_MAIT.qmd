@@ -1,0 +1,279 @@
+---
+title: "GSE157007 — PBMC Aging & Frailty"
+format: html
+editor: visual
+---
+
+# PBMC aging & frailty — GSE157007
+
+**Dataset**: GSE157007 Multidimensional single-cell analysis of human peripheral blood reveals characteristic features of the immune system landscape in aging and frailty
+
+**Overall design** Three cord blood samples, PBMC samples from 3 healthy young, 6 healthy old and 5 frail donors were used for single-cell RNA, TCR and cell surface protein (CCR7, CD45RA, CD4 and CD8) antibody barcoded sequencing to create a single-cell transcriptome and TCR atlas from newborns to frailty.
+
+**Goal.** check B-cell clusters and whether a clear MAIT signature exists; want to check if there is changed MAIT phenotype with aging or changed B cell MAIT interactions with aging.
+
+**Result: clear B cell signature but no MAIT signature.**
+
+**Things to improve:** maybe look for TCR-seq to look for MAIT cells
+
+![](images/clipboard-1569864347.png)
+
+![](images/clipboard-2950709300.png)
+
+```{r}
+need <- c(
+  "Seurat", "Matrix", "data.table", "stringr", "patchwork",
+  "ggplot2", "CellChat", "igraph"
+)
+for (p in need) if (!requireNamespace(p, quietly = TRUE)) install.packages(p)
+suppressPackageStartupMessages({
+  library(Seurat); library(Matrix); library(data.table); library(stringr)
+  library(patchwork); library(ggplot2); library(CellChat); library(igraph)
+})
+
+```
+
+```{r}
+library(data.table)
+library(Matrix)
+library(Seurat)
+library(stringr)
+
+data_dir <- "~/Downloads/GSE157007_RAW"  # <- set your folder
+
+# discover sample prefixes from the matrix file name
+pref_from_files <- function(dir) {
+  mtx <- list.files(dir, pattern = "_matrix\\.(mtx|tsv)\\.gz$", full.names = FALSE)
+  sub("_matrix\\.(mtx|tsv)\\.gz$", "", mtx)
+}
+
+# read one 10x triplet; matrix can be *.mtx.gz OR *.tsv.gz (but still MTX content)
+read_one_sample <- function(prefix, dir = data_dir) {
+  # candidates for matrix
+  f_mtx1 <- file.path(dir, paste0(prefix, "_matrix.mtx.gz"))
+  f_mtx2 <- file.path(dir, paste0(prefix, "_matrix.tsv.gz"))   # some dumps misname MTX as TSV
+  f_mtx  <- if (file.exists(f_mtx1)) f_mtx1 else if (file.exists(f_mtx2)) f_mtx2 else NA_character_
+  if (is.na(f_mtx)) stop("No matrix file for prefix: ", prefix)
+
+  # features/genes file variants
+  f_feat1 <- file.path(dir, paste0(prefix, "_features.tsv.gz"))
+  f_feat2 <- file.path(dir, paste0(prefix, "_genes.tsv.gz"))
+  f_feat  <- if (file.exists(f_feat1)) f_feat1 else if (file.exists(f_feat2)) f_feat2 else NA_character_
+  if (is.na(f_feat)) stop("No features/genes file for prefix: ", prefix)
+
+  # barcodes
+  f_cell <- file.path(dir, paste0(prefix, "_barcodes.tsv.gz"))
+  if (!file.exists(f_cell)) stop("No barcodes file for prefix: ", prefix)
+
+  # ---- read Matrix Market (even if named .tsv.gz) ----
+  con <- gzfile(f_mtx, open = "rt")
+  on.exit(close(con), add = TRUE)
+  first_line <- readLines(con, n = 1)
+  # rewind to start
+  close(con); con <- gzfile(f_mtx, open = "rt")
+
+  # if it's MTX (starts with "%%MatrixMarket" or first non-comment is 3 integers), use readMM
+  is_mtx_like <- grepl("^%%MatrixMarket", first_line) || grepl("^[0-9]+\\s+[0-9]+\\s+[0-9]+\\s*$", first_line)
+  if (!is_mtx_like) {
+    stop("Matrix file doesn't look like MatrixMarket: ", basename(f_mtx),
+         "\nFirst line: ", first_line, "\n(If this truly is a wide TSV matrix, we can add a TSV reader.)")
+  }
+  M <- readMM(f_mtx)
+
+  # features (gene IDs)
+  feat_dt <- fread(f_feat, header = FALSE)
+  # common 10x formats: 2 or 3 columns; first is gene ID/symbol
+  genes <- feat_dt[[1]]
+  if (length(genes) != nrow(M)) {
+    stop("Feature count mismatch: features=", length(genes), " rows; matrix rows=", nrow(M))
+  }
+
+  # barcodes
+  bc_dt <- fread(f_cell, header = FALSE)
+  barcodes <- bc_dt[[1]]
+  if (length(barcodes) != ncol(M)) {
+    stop("Barcode count mismatch: barcodes=", length(barcodes), " cols; matrix cols=", ncol(M))
+  }
+
+  rownames(M) <- make.unique(genes)
+  colnames(M) <- paste0(prefix, "_", barcodes)
+
+  # ensure sparse dgCMatrix
+  if (!inherits(M, "dgCMatrix")) {
+    M <- Matrix(M, sparse = TRUE)
+  }
+  M
+}
+
+# ---------- build Seurat objects ----------
+prefixes <- pref_from_files(data_dir)
+cat("Found prefixes:\n"); print(prefixes)
+
+objs <- list()
+for (pfx in prefixes) {
+  cat("Reading", pfx, "...\n")
+  mat <- read_one_sample(pfx)
+  so  <- CreateSeuratObject(counts = mat, min.cells = 3, min.features = 200)
+  so$sample_id <- pfx
+  # optionally also assign cohort here once you have group_map (next block)
+  objs[[pfx]] <- so
+}
+
+```
+
+```{r}
+library(stringr)
+
+# 1) Inspect what your sample_id actually looks like
+unique_sids <- vapply(objs, function(o) o$sample_id[1], character(1))
+cat("sample_id values:\n"); print(unique(unique_sids))
+
+# 2) A safe extractor: get codes like F023 or OH15 from either
+#    "GSM4750298_F023" or just "F023", etc.
+extract_code <- function(x) {
+  # try suffix pattern "..._F023" or "..._OH15"
+  m <- str_match(x, "(F\\d{3}|OH\\d{2})(?:$|[^0-9])")
+  # str_match returns matrix; the 2nd column is the capture
+  code <- m[,2]
+  # if still NA, try start-of-string pattern
+  code[is.na(code)] <- str_match(x[is.na(code)], "^(F\\d{3}|OH\\d{2})")[,2]
+  code
+}
+
+codes <- extract_code(unique_sids)
+data.frame(sample_id = unique_sids, code = codes)
+
+
+```
+
+2)  Sample → cohort mapping (Cord / Young / Old / Frail)
+
+```{r}
+group_map <- c(
+  # Frail
+  "F002"="Frail","F004"="Frail","F006"="Frail","F007"="Frail","F008"="Frail",
+  # Young
+  "F012"="Young","F013"="Young","F014"="Young",
+  # Cord blood
+  "F016"="Cord","F017"="Cord","F024"="Cord",
+  # Old
+  "F020"="Old","F021"="Old","F023"="Old","OH14"="Old","OH15"="Old","OH17"="Old"
+)
+
+for (nm in names(objs)) {
+  sid   <- objs[[nm]]$sample_id[1]
+  short <- extract_code(sid)
+  cohort <- if (!is.na(short) && short %in% names(group_map)) group_map[[short]] else "Unknown"
+  if (identical(cohort, "Unknown")) {
+    warning("Unmapped sample_id='", sid, "' (extracted code='", short, "'). Set to 'Unknown'.")
+  }
+  objs[[nm]]$cohort <- factor(cohort, levels = c("Cord","Young","Old","Frail","Unknown"))
+}
+
+# sanity check
+table(vapply(objs, function(o) as.character(o$cohort[1]), character(1)))
+
+```
+
+3)  Merge + QC + Normalize + PCA + UMAP + Clustering
+
+```{r}
+pbmc <- merge(objs[[1]], objs[-1])
+pbmc[["percent.mt"]] <- PercentageFeatureSet(pbmc, pattern = "^MT-")
+
+# light QC (tune to your taste)
+VlnPlot(pbmc, c("nFeature_RNA","nCount_RNA","percent.mt"), ncol=3)
+pbmc <- subset(pbmc, subset = nFeature_RNA > 300 & nFeature_RNA < 6000 & percent.mt < 15)
+
+```
+
+```{r}
+# --- 0) Clean up any accidental variable name collisions
+for (nm in c("assay","layer","layers","dims","features")) {
+  if (exists(nm, inherits = FALSE)) rm(list = nm, inherits = FALSE)
+}
+
+# --- 1) Work on RNA assay and discover layers
+DefaultAssay(pbmc) <- "RNA"
+
+avail_layers <- Layers(pbmc[["RNA"]])  # e.g., c("counts", "data") or c("counts.17","data")
+print(avail_layers)
+
+# Choose a counts-like layer robustly
+layer_counts <- if ("counts" %in% avail_layers) {
+  "counts"
+} else if (any(grepl("^counts", avail_layers, ignore.case = TRUE))) {
+  grep("^counts", avail_layers, value = TRUE, ignore.case = TRUE)[1]
+} else {
+  # fallback: take the first layer as "counts-like" (some imports only have one raw layer)
+  avail_layers[1]
+}
+message("Using counts layer: ", layer_counts)
+
+
+
+```
+
+```{r}
+
+library(Matrix)
+library(biomaRt)
+
+DefaultAssay(pbmc) <- "RNA"
+
+# 1) Make sure you have a single counts layer
+pbmc <- JoinLayers(pbmc, assay = "RNA")  # if available in your Seurat v5
+cnt <- GetAssayData(pbmc, assay = "RNA", layer = "counts")  # this is a dgCMatrix (sparse)
+
+# 2) Map Ensembl -> SYMBOL using biomart (build mapping from the layer rownames)
+ens <- sub("\\.\\d+$", "", rownames(cnt))
+mart <- useEnsembl(biomart = "genes", dataset = "hsapiens_gene_ensembl")
+map <- getBM(attributes = c("ensembl_gene_id", "hgnc_symbol"),
+             filters    = "ensembl_gene_id",
+             values     = unique(ens),
+             mart       = mart)
+sym_lookup <- setNames(map$hgnc_symbol, map$ensembl_gene_id)
+newnames <- ifelse(ens %in% names(sym_lookup) & nzchar(sym_lookup[ens]),
+                   sym_lookup[ens], ens)
+
+# 3) MEMORY-SAFE sparse aggregation: sum duplicated SYMBOL rows
+g <- factor(newnames)                       # group per symbol
+idx <- as.integer(g)
+G <- sparseMatrix(i = seq_along(idx), j = idx, x = 1,
+                  dims = c(length(idx), nlevels(g)))   # (genes x symbols)
+cnt_sum <- t(G) %*% cnt                     # (symbols x cells), still sparse
+rownames(cnt_sum) <- levels(g)
+
+# 4) Rebuild RNA assay with SYMBOL rownames (no densification)
+pbmc[["RNA"]] <- CreateAssayObject(counts = cnt_sum)
+DefaultAssay(pbmc) <- "RNA"
+
+# 5) Re-do minimal pipeline after changing counts
+pbmc[["percent.mt"]] <- PercentageFeatureSet(pbmc, pattern = "^MT-")
+pbmc <- NormalizeData(pbmc, verbose = FALSE)
+pbmc <- FindVariableFeatures(pbmc, nfeatures = 2000, verbose = FALSE)
+pbmc <- ScaleData(pbmc, features = VariableFeatures(pbmc), block.size = 300, verbose = FALSE)
+
+npcs_use <- min(25L, length(VariableFeatures(pbmc)))
+pbmc <- RunPCA(pbmc, features = VariableFeatures(pbmc), npcs = npcs_use, approx = TRUE, verbose = FALSE)
+ndims <- min(15L, npcs_use)
+pbmc <- FindNeighbors(pbmc, dims = 1:ndims, verbose = FALSE)
+pbmc <- FindClusters(pbmc, resolution = 0.6, verbose = FALSE)
+pbmc <- RunUMAP(pbmc, dims = 1:ndims, n.neighbors = max(10L, min(30L, ncol(pbmc)-1L)), verbose = FALSE)
+
+```
+
+```{r}
+b_markers    <- c("MS4A1","CD79A","CD79B","BANK1")
+mait_markers <- c("KLRB1","SLC4A10","TRAV1-2","ZBTB16","RORC","CXCR6","IL7R")
+
+DotPlot(pbmc, features = b_markers) + RotatedAxis()
+DotPlot(pbmc, features = mait_markers) + RotatedAxis()
+
+```
+
+conclusion: i didn't see a clear MAIT cell signature
+
+![](images/clipboard-1569864347.png)
+
+![](images/clipboard-2950709300.png)

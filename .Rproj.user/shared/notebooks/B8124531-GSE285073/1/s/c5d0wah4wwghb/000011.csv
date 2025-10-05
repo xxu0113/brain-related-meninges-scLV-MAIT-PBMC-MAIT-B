@@ -1,0 +1,6 @@
+"0","veh <- Read10X(data.dir = veh_path)"
+"0","acz <- Read10X(data.dir = acz_path)"
+"0",""
+"0","veh_seurat <- CreateSeuratObject(counts = veh, project = ""Vehicle"")"
+"0","acz_seurat <- CreateSeuratObject(counts = acz, project = ""ARC"")"
+"0",""

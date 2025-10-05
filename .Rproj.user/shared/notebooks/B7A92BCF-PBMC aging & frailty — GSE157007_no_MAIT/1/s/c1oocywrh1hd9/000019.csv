@@ -1,0 +1,5 @@
+"0","pbmc <- merge(objs[[1]], objs[-1])"
+"0","pbmc[[""percent.mt""]] <- PercentageFeatureSet(pbmc, pattern = ""^MT-"")"
+"0",""
+"0","# light QC (tune to your taste)"
+"0","VlnPlot(pbmc, c(""nFeature_RNA"",""nCount_RNA"",""percent.mt""), ncol=3)"

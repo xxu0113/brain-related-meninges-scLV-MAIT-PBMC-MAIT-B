@@ -1,0 +1,4 @@
+"0","b_markers    <- c(""MS4A1"",""CD79A"",""CD79B"",""BANK1"")"
+"0","mait_markers <- c(""KLRB1"",""SLC4A10"",""TRAV1-2"",""ZBTB16"",""RORC"",""CXCR6"",""IL7R"")"
+"0",""
+"0","DotPlot(pbmc, features = b_markers) + RotatedAxis()"

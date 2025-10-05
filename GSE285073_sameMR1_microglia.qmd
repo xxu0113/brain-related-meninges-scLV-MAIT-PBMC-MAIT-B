@@ -1,0 +1,121 @@
+---
+title: "GSE285073_sameMR1_microglia"
+format: html
+editor: visual
+---
+
+## GSE285073_sameMR1_microglia
+
+**Goal:** If microglia have changed MR1 expression
+
+**conclusion**; it is overall same, but maybe there is a decrease for microglia after ARC treatment.
+
+**Next:** maybe lookinto other tissue/other cells like B cells/other MAIT interacting partners.
+
+```{r}
+library(Seurat)
+library(dplyr)
+library(ggplot2)
+
+```
+
+```{r}
+# Vehicle group
+veh_path <- "~/Downloads/processed/veh/"
+
+# ARC-treated group
+acz_path <- "~/Downloads/Volumes 2/Active/JayC/GEO/KimKD_MeningealLymphatics_2024/microglia.acz.vehicle/processed/acz/"
+
+```
+
+```{r}
+veh <- Read10X(data.dir = veh_path)
+acz <- Read10X(data.dir = acz_path)
+
+veh_seurat <- CreateSeuratObject(counts = veh, project = "Vehicle")
+acz_seurat <- CreateSeuratObject(counts = acz, project = "ARC")
+
+```
+
+```{r}
+veh_seurat$group <- "Vehicle"
+acz_seurat$group <- "ARC"
+
+merged <- merge(veh_seurat, y = acz_seurat, add.cell.ids = c("veh", "acz"))
+
+grep("Mr1", rownames(merged), ignore.case = TRUE, value = TRUE)
+
+```
+
+```{r}
+VlnPlot(merged, features = "Mr1", group.by = "group", pt.size = 0.1) +
+  theme_minimal() +
+  ggtitle("Mr1 Expression in Microglia (ARC vs Vehicle)")
+
+```
+
+```{r}
+mr1_expr <- FetchData(merged, vars = "Mr1") %>% 
+  mutate(group = merged$group)
+
+wilcox.test(Mr1 ~ group, data = mr1_expr)
+
+```
+
+```{r}
+mr1_data <- FetchData(merged, vars = "Mr1") %>%
+  mutate(group = merged$group)
+
+# Compare median and mean expression
+mr1_data %>%
+  group_by(group) %>%
+  summarise(
+    mean_expr = mean(Mr1),
+    median_expr = median(Mr1),
+    pct_expressing = mean(Mr1 > 0) * 100
+  )
+
+
+```
+
+```{r}
+DotPlot(merged, features = "Mr1", group.by = "group")
+
+```
+
+```{r}
+library(Seurat)
+library(ggplot2)
+library(dplyr)
+
+# pick a usable assay/layer
+ass <- if ("RNA" %in% names(merged@assays)) "RNA" else DefaultAssay(merged)
+lyr <- intersect(c("data","scale.data","counts"), Layers(merged[[ass]]))[1]
+
+# extract Mr1 expression
+gene <- c("Mr1","MR1")[c("Mr1","MR1") %in% rownames(merged)][1]
+expr <- FetchData(merged, vars = c(gene, "group"), assay = ass, layer = lyr)
+colnames(expr) <- c("expr","group")
+
+ggplot(expr, aes(x = expr, fill = group)) +
+  geom_histogram(position = "identity", alpha = 0.5, bins = 40) +
+  facet_wrap(~group, ncol = 1) +
+  labs(title = paste0(gene, " expression histogram"),
+       x = "Expression level", y = "Cell count") +
+  theme_minimal()
+
+```
+
+conclusion; it is overall same, but maybe there is a decrease for microglia after ARC treatment.
+
+```{r}
+# Case-insensitive search for MHC-I genes
+grep("^H2-|^B2m$|^Tap", rownames(merged), ignore.case = TRUE, value = TRUE)
+
+```
+
+```{r}
+mhc1_genes <- c("H2-K1", "H2-D1", "B2m", "Tap1", "Tap2", "Tapbp", "Tapbpl")
+VlnPlot(merged, features = mhc1_genes, group.by = "group", pt.size = 0.1, ncol = 3)
+
+```

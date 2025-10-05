@@ -1,0 +1,5 @@
+"0",""
+"0","# 气泡图 / feature plot"
+"0","FeaturePlot(pbmc, features = c(""MS4A1"",""CD79A"",""ZBTB16"",""CXCR6"",""IL7R""), "
+"0","            reduction=""umap"", cols=c(""lightgrey"",""blue""))"
+"0",""

@@ -1,0 +1,268 @@
+# ============================================================
+# 03_tcr_mait_calls.R
+# - Parse 10x V(D)J "filtered_contig_annotations.csv.gz"
+# - Call canonical MAIT α-chain (TRAV1-2 + TRAJ33/12/20)
+# - Summarize by sample + diagnosis
+# - (Optional) Join to Seurat objects and test cluster enrichment
+# Outputs (lightweight): outputs/tcr/*.tsv and outputs/tcr/*.png
+# ============================================================
+
+suppressPackageStartupMessages({
+  library(data.table)
+  library(dplyr)
+  library(stringr)
+  library(ggplot2)
+  library(tidyr)
+  library(Seurat)
+})
+
+# --------------------------
+# 0) Paths (EDIT if needed)
+# --------------------------
+dir_tcr   <- "data/TCR"                 # where your GSM*_filtered_contig_annotations.csv.gz live
+dir_out   <- "outputs/tcr"
+dir_fig   <- file.path(dir_out, "figures")
+dir_tbl   <- file.path(dir_out, "tables")
+dir.create(dir_fig, showWarnings = FALSE, recursive = TRUE)
+dir.create(dir_tbl, showWarnings = FALSE, recursive = TRUE)
+
+# Optional: saved Seurat objects (local-only, not on GitHub)
+rds_csf   <- "outputs/seurat/csf_sct.rds"       # if you saved earlier
+rds_blood <- "outputs/seurat/blood_sct.rds"
+
+# --------------------------
+# 1) Load all TCR annotation files
+# --------------------------
+ann_files <- list.files(
+  dir_tcr,
+  pattern = "filtered_contig_annotations\\.csv\\.gz$",
+  full.names = TRUE
+)
+stopifnot(length(ann_files) > 0)
+
+# Helper: derive a sample_id from file name, e.g.
+# "GSM3984378_CSF1_filtered_contig_annotations.csv.gz" -> "GSM3984378_CSF1"
+file_to_sample <- function(p) {
+  base <- basename(p)
+  str_remove(base, "_filtered_contig_annotations\\.csv\\.gz$")
+}
+
+tcr_list <- lapply(ann_files, function(f) {
+  dt <- fread(f)
+  dt$sample_id <- file_to_sample(f)
+  dt
+})
+tcr <- rbindlist(tcr_list, fill = TRUE)
+
+# Keep productive contigs only
+tcr <- tcr %>% filter(productive %in% c(TRUE, "true", "True", "TRUE", 1))
+
+# --------------------------
+# 2) Call canonical MAIT α-chain
+#    Strict: TRAV1-2 + (TRAJ33 | TRAJ12 | TRAJ20)
+# --------------------------
+is_mait_alpha <- function(v_gene, j_gene) {
+  v_ok <- str_detect(v_gene, "^TRAV1-2")
+  j_ok <- str_detect(j_gene, "^TRAJ(33|12|20)$")
+  v_ok & j_ok
+}
+
+tra <- tcr %>%
+  filter(chain %in% c("TRA", "Alpha")) %>%
+  transmute(sample_id, barcode, chain, v_gene, j_gene, cdr3,
+            MAIT_TRA = is_mait_alpha(v_gene, j_gene))
+
+# Collapse to one row per cell: if any TRA meets MAIT criteria → MAIT_TCR = TRUE
+mait_by_cell <- tra %>%
+  group_by(sample_id, barcode) %>%
+  summarise(MAIT_TCR = any(MAIT_TRA), .groups = "drop")
+
+# --------------------------
+# 3) Summarize by sample
+# --------------------------
+per_sample <- mait_by_cell %>%
+  group_by(sample_id) %>%
+  summarise(
+    n_cells_with_TCR = n(),                # cells with any productive TRA
+    n_MAIT_TCR = sum(MAIT_TCR),
+    prop_MAIT_TCR = ifelse(n_cells_with_TCR > 0, n_MAIT_TCR / n_cells_with_TCR, NA_real_),
+    .groups = "drop"
+  )
+# ---- Add diagnosis mapping from GSM IDs to TCR_* labels ----
+library(tidyr)
+# per_sample currently has: sample_id, n_cells_with_TCR, n_MAIT_TCR, prop_MAIT_TCR
+# Turn it into tcr_cnt and add a bare GSM column we can join on
+tcr_cnt <- per_sample |>
+  mutate(
+    GSM = sub("_.*$", "", sample_id),
+    MAIT_like_count = n_MAIT_TCR
+  )
+
+# GEO-derived mapping: GSM -> TCR_* label, then derive Diagnosis
+tcr_lookup <- tibble::tribble(
+  ~GSM,         ~TCR_label,
+  "GSM3984378", "TCR_HC9",
+  "GSM3984379", "TCR_AD6",
+  "GSM3984380", "TCR_HC10",
+  "GSM3984381", "TCR_HC11",
+  "GSM3984382", "TCR_MCI3",
+  "GSM3984383", "TCR_AD7",
+  "GSM3984384", "TCR_PD3",
+  "GSM3984385", "TCR_HC12",
+  "GSM3984386", "TCR_AD8",
+  "GSM3984387", "TCR_PD4",
+  "GSM3984388", "TCR_MCI2",
+  "GSM3984389", "TCR_HC13",
+  "GSM3984390", "TCR_HC14",
+  "GSM3984391", "TCR_PD5",
+  "GSM3984392", "TCR_MCI5",
+  "GSM3984393", "TCR_HC15",
+  "GSM3984394", "TCR_MCI6",
+  "GSM3984395", "TCR_AD9",
+  "GSM3984396", "TCR_MCI7",
+  "GSM3984397", "TCR_HC16",
+  "GSM3984398", "TCR_PD6",
+  "GSM3984399", "TCR_PD7"
+)
+
+tcr_cnt <- tcr_cnt |>
+  dplyr::left_join(tcr_lookup, by = "GSM") |>
+  mutate(
+    Diagnosis = sub("^TCR_([A-Z]+).*", "\\1", TCR_label),
+    Diagnosis = factor(Diagnosis, levels = c("HC","MCI","AD","PD"))
+  )
+
+# Quick check
+print(tcr_cnt |> dplyr::count(Diagnosis))
+
+# Box + jitter of MAIT-like TRA calls by diagnosis
+p_diag <- ggplot(tcr_cnt, aes(x = Diagnosis, y = MAIT_like_count)) +
+  geom_boxplot(outlier.shape = NA, width = 0.6, alpha = 0.25) +
+  geom_jitter(width = 0.15, height = 0, size = 2) +
+  labs(
+    title = "MAIT-like TRA calls per sample (CSF TCR)",
+    y = "Count (TRAV1-2 + TRAJ33/12/20)",
+    x = ""
+  ) +
+  theme_classic(base_size = 12)
+
+print(p_diag)
+
+# Save light-weight outputs
+if (!dir.exists(dir_out)) dir.create(dir_out, recursive = TRUE)
+data.table::fwrite(tcr_cnt, file.path(dir_out, "csf_tcr_mait_counts_by_diagnosis.tsv"), sep = "\t")
+ggsave(file.path(dir_out, "csf_tcr_mait_by_diagnosis.png"), p_diag, width = 6, height = 4, dpi = 300)
+
+# ---------- 0) pick a Seurat object ----------
+dir_out <- "outputs/csf"
+csf <- readRDS(file.path(dir_out, "csf_sct.rds"))
+obj <- csf   # or: obj <- blood
+
+head(colnames(obj), 10)
+
+lookup <- c(
+  GSM3984199_CSF1 = "HC",
+  GSM3984200_CSF2 = "AD",
+  GSM3984201_CSF3 = "HC",
+  GSM3984202_CSF4 = "HC",
+  GSM3984203_CSF5 = "MCI",
+  GSM3984204_CSF6 = "AD",
+  GSM3984205_CSF8 = "HC",
+  GSM3984206_CSF9 = "AD",
+  GSM3984207_CSF11= "MCI",
+  GSM3984208_CSF12= "HC",
+  GSM3984209_CSF13= "HC",
+  GSM3984210_CSF15= "MCI",
+  GSM3984211_CSF16= "HC",
+  GSM3984212_CSF17= "MCI",
+  GSM3984213_CSF18= "AD",
+  GSM3984214_CSF19= "MCI",
+  GSM3984215_CSF20= "HC",
+  GSM3984216_CSF23= "HC"
+)
+
+obj$Diagnosis <- unname(lookup[as.character(csf$sample_id)])
+
+# ---------- 1) extract sample_id and barcode from Seurat cell names ----------
+# Your colnames look like "<sample_id>_<barcode>"
+meta <- obj@meta.data
+meta$cell <- rownames(meta)
+parts <- tstrsplit(meta$cell, "_", fixed = TRUE)
+# sample_id is everything except the final piece; barcode is the final piece
+# (because your sample_id itself contains an underscore, e.g., GSM3984199_CSF1)
+meta$barcode   <- parts[[length(parts)]]                 # last token
+meta$sample_id <- sub(paste0("_", meta$barcode, "$"), "", meta$cell)
+
+# ---------- 2) join MAIT_TCR calls to metadata ----------
+# mait_by_cell must exist from your TCR script; ensure it's unique per cell
+stopifnot(all(c("sample_id","barcode","MAIT_TCR") %in% colnames(mait_by_cell)))
+
+meta2 <- meta |>
+  dplyr::left_join(mait_by_cell, by = c("sample_id","barcode")) |>
+  dplyr::mutate(MAIT_TCR = dplyr::coalesce(MAIT_TCR, FALSE))  # cells w/o a call -> FALSE
+
+# write back into Seurat object
+obj$MAIT_TCR   <- meta2$MAIT_TCR
+obj$sample_id  <- meta2$sample_id
+obj$barcode    <- meta2$barcode
+
+# ---------- 3) summarize by cluster ----------
+Idents(obj) <- "seurat_clusters"
+
+library(dplyr)
+clust_counts <- obj@meta.data |>
+  group_by(seurat_clusters) |>
+  summarise(
+    n_cells      = n(),
+    n_MAIT_TCR   = sum(MAIT_TCR, na.rm = TRUE),
+    prop_MAIT_TCR = n_MAIT_TCR / n_cells
+  ) |>
+  arrange(as.numeric(as.character(seurat_clusters)))
+clust_counts
+
+# ---------- 4) visualize: which clusters have MAIT-like TCRs? ----------
+library(ggplot2)
+
+p_bar <- ggplot(clust_counts,
+                aes(x = seurat_clusters, y = prop_MAIT_TCR)) +
+  geom_col() +
+  geom_text(aes(label = n_MAIT_TCR), vjust = -0.4, size = 3) +
+  labs(x = "Cluster", y = "Prop. cells with MAIT-like TCR",
+       title = "MAIT-like TCR enrichment by cluster") +
+  theme_classic()
+p_bar
+
+# Optionally, show where those cells sit on t-SNE/UMAP
+p_cells <- DimPlot(obj, reduction = "tsne", group.by = "MAIT_TCR", cols = c("grey80","red")) +
+  ggtitle("Cells with MAIT-like TCR (red)")
+p_cells
+
+# ---------- 5) by diagnosis within a cluster (e.g., your CSF cluster 7) ----------
+# First make sure you have obj$Diagnosis populated (you did this earlier for CSF/Blood).
+target_cluster <- "7"
+within_c7 <- obj@meta.data |>
+  filter(seurat_clusters == target_cluster) |>
+  group_by(Diagnosis) |>
+  summarise(
+    n_cells = n(),
+    n_MAIT  = sum(MAIT_TCR),
+    prop_MAIT = n_MAIT / n_cells,
+    .groups = "drop"
+  )
+
+within_c7
+
+
+p_c7 <- ggplot(within_c7, aes(Diagnosis, prop_MAIT)) +
+  geom_col() +
+  geom_text(aes(label = paste0(n_MAIT,"/",n_cells)), vjust = -0.4, size = 3) +
+  labs(y = "Prop. MAIT-like TCR in cluster 7",
+       title = "Cluster 7: MAIT-like TCR by diagnosis") +
+  theme_classic()
+p_c7
+
+unique(meta$sample_id)
+unique(mait_by_cell$sample_id)
+
+## Q: How do I know that CSF1 in the Seurat object and 
+## CSF1 in the TCR data refer to the same biological sample?

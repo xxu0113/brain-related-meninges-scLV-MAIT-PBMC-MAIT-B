@@ -1,0 +1,161 @@
+---
+title: "mouse_meninges_old_more_MAIT_GSE161290"
+format: pdf
+editor: visual
+---
+
+I downloaded the dataset from this paper: **Age-related alterations in meningeal immunity drive impaired CNS lymphatic drainage.**
+
+It is for mouse meninges: They have 2 old mice and 2 young miceThey say: Meningeal immunity is critical to appropriate CNS function. Here we perform single cell RNA-sequencing to investigate how brain and meningeal stromal populations regulate immune trafficking and retention in young and old mice sample .
+
++----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| I think there are more MAIT in one of the old mice sample (may be 5 mice per sample), (because below) in the meninges of mouse.                                                                                                              |
++----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| 10 young (2 months) and 10 old (24 months) mice were sacrificed with euthasol and dural meninges were collected. Dura were dissociated with collagenase 8 to obtain a single cell suspension and sorted by FACS to obtain all DAPI-Singlets. |
++----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| ![](images/clipboard-3637585132.png)                                                                                                                                                                                                         |
++----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+
+There is another dataset for human, but that requires synapse: Dissecting the human leptomeninges at single-cell resolution
+
+```{r}
+# ---- 0) Setup ----
+library(Seurat)
+library(tidyverse)
+library(Matrix)
+
+# Path to the four 10X folders you showed in the screenshot
+base <- "~/Downloads/GSE161290_RAW"
+paths <- c(MO1 = file.path(base, "MO1"),
+           MO2 = file.path(base, "MO2"),
+           MY1 = file.path(base, "MY1"),
+           MY2 = file.path(base, "MY2"))
+
+stopifnot(all(dir.exists(paths)))
+
+# ---- 1) Read 10X and build Seurat objects with metadata ----
+make_obj <- function(pth, sample){
+  m <- Read10X(pth)
+  obj <- CreateSeuratObject(counts = m, project = sample, min.cells = 3, min.features = 200)
+  obj$sample <- sample
+  obj$age    <- ifelse(startsWith(sample, "MO"), "Old", "Young")
+  obj$grp    <- paste0(obj$age, "_", sample)
+  obj
+}
+
+objs <- imap(paths, make_obj)
+
+# ---- 2) Basic QC (you can tune thresholds) ----
+objs <- lapply(objs, function(o){
+  o[["percent.mt"]] <- PercentageFeatureSet(o, pattern = "^mt-") # mouse mt- prefix
+  subset(o, subset = nFeature_RNA >= 300 & nFeature_RNA <= 6000 & percent.mt <= 15)
+})
+
+```
+
+```{r}
+
+# ---- 3) Integrative normalization  ----
+
+objs <- lapply(objs, function(x) {
+  x <- NormalizeData(x)
+  x <- FindVariableFeatures(x, nfeatures = 3000)
+  x
+})
+
+features <- SelectIntegrationFeatures(object.list = objs, nfeatures = 3000)
+
+anchors <- FindIntegrationAnchors(
+  object.list = objs,
+  anchor.features = features
+)
+
+combined <- IntegrateData(anchorset = anchors)
+DefaultAssay(combined) <- "integrated"
+
+
+```
+
+```{r}
+# continue from `combined` (DefaultAssay = "integrated")
+combined <- ScaleData(combined, verbose = FALSE)
+combined <- RunPCA(combined, npcs = 50, verbose = FALSE)
+ElbowPlot(combined, ndims = 50)
+
+combined <- RunUMAP(combined, dims = 1:30)  # adjust dims per ElbowPlot
+combined <- FindNeighbors(combined, dims = 1:30)
+combined <- FindClusters(combined, resolution = 0.4)  # try 0.2–1.0
+DimPlot(combined, reduction = "umap", label = TRUE) + NoLegend()
+
+```
+
+```{r}
+mait_genes <- c(
+  # T cell core
+  "Cd3e","Cd3d","Cd3g","Trac","Lck",
+  # MAIT-enriched / innate-like T features (mouse)
+  "Zbtb16","Rorc","Il7r","Cxcr6","Ccr6","Il18r1","Itgae","Klrk1", 
+  # helper/context
+  "Tbx21","Gata3","Ifng","Il17a","Klf2"
+)
+
+# Which of these are in your matrix?
+mait_genes <- mait_genes[mait_genes %in% rownames(combined)]
+
+# DotPlot by cluster
+DotPlot(combined, features = mait_genes) + RotatedAxis()
+
+# UMAP for a few key ones
+FeaturePlot(combined, features = c("Zbtb16","Rorc","Cxcr6","Il7r"), ncol = 2)
+
+```
+
+```{r}
+# Make sure cluster identities are set
+Idents(combined) <- "seurat_clusters"
+
+# Add a helper column: is cluster 12
+combined$cluster12 <- combined$seurat_clusters == "12"
+
+# Absolute counts of cluster 12 by age group
+abs_counts <- table(combined$age, combined$cluster12)
+abs_counts
+
+```
+
+```{r}
+library(dplyr)
+
+counts_summary <- combined@meta.data %>%
+  group_by(age) %>%
+  summarise(
+    total_cells   = n(),
+    cluster12_cells = sum(seurat_clusters == "12"),
+    prop_cluster12  = cluster12_cells / total_cells
+  )
+
+counts_summary
+
+```
+
+```{r}
+library(dplyr)
+library(ggplot2)
+
+# Per-sample proportion of cluster 12
+prop_by_sample <- combined@meta.data %>%
+  mutate(is_c12 = seurat_clusters == "12") %>%
+  group_by(orig.ident, age) %>%
+  summarise(prop = mean(is_c12), n = n(), .groups = "drop")
+
+prop_by_sample
+t.test(prop ~ age, data = prop_by_sample)   # Young vs Old
+
+ggplot(prop_by_sample, aes(age, prop, color = age)) +
+  geom_boxplot(outlier.shape = NA) +
+  geom_jitter(width = 0.15, size = 3) +
+  ylab("Proportion of cluster 12 (MAIT-like)") +
+  theme_classic() +
+  scale_color_manual(values = c(Young = "#33a02c", Old = "#e31a1c"))
+
+```

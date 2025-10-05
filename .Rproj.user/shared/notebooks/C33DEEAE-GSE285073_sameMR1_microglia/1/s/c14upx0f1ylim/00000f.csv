@@ -1,0 +1,3 @@
+"0","mhc1_genes <- c(""H2-K1"", ""H2-D1"", ""B2m"", ""Tap1"", ""Tap2"", ""Tapbp"", ""Tapbpl"")"
+"0","VlnPlot(merged, features = mhc1_genes, group.by = ""group"", pt.size = 0.1, ncol = 3)"
+"0",""
